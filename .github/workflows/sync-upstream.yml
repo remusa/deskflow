@@ -206,6 +206,10 @@ jobs:
           fi
           ls -lh build/*.dmg
 
+      # Mirrors upstream's test-package action for macOS (explicit mountpoint,
+      # "Y" piped to attach — parsing attach's stdout table is how the first
+      # version failed with "hdiutil: attach canceled" on the hosted runner,
+      # 2026-12-28), plus a codesign report.
       - name: Verify DMG
         if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run != true
         run: |
@@ -213,11 +217,11 @@ jobs:
           DMG="build/deskflow-${{ steps.sync.outputs.label }}-macos-arm64.dmg"
           test -f "$DMG"
           hdiutil verify "$DMG"
-          MOUNT="$(hdiutil attach -nobrowse -readonly "$DMG" | tail -1 | awk -F '\t' '{print $NF}')"
-          echo "Mounted at $MOUNT"
-          test -d "$MOUNT/Deskflow.app"
-          codesign -dv "$MOUNT/Deskflow.app" 2>&1 | head -5
-          hdiutil detach "$MOUNT"
+          echo "Y" | hdiutil attach "$DMG" -nobrowse -mountpoint /tmp/deskflow-dmg
+          test -d /tmp/deskflow-dmg/Deskflow.app
+          codesign -dv /tmp/deskflow-dmg/Deskflow.app 2>&1 | head -5
+          /tmp/deskflow-dmg/Deskflow.app/Contents/MacOS/deskflow-core --version
+          hdiutil detach /tmp/deskflow-dmg
 
       # Only reached after a successful build: publish the rebased stack and
       # the tag. The stack rewrite is a force-push by construction (cherry-pick
