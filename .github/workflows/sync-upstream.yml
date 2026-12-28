@@ -1,0 +1,249 @@
+# Sync this fork with deskflow/deskflow master and cut a patched macOS arm64 release.
+#
+# The fork's reason to exist is the per-computer clipboard sharing patch
+# (517d38020, "feat(server): add per-computer clipboard sharing option",
+# interim until deskflow/deskflow#10496 merges and ships in a release).
+# Everything on fork master that upstream lacks is, by construction, "the
+# patch stack" — this workflow derives it with `rev-list upstream/master..HEAD`
+# instead of hardcoding a SHA, so the stack can grow (this workflow file
+# itself rides along as one of the fork-only commits) without editing here.
+#
+# Safety properties:
+#   * Cherry-pick conflict  -> job fails, NOTHING is pushed or released.
+#     A human rebases the patch stack by hand, then re-runs this.
+#   * Build happens BEFORE any push. A failed build leaves fork master
+#     untouched, so the next scheduled run simply retries the same sync.
+#   * Already-synced + latest release already points at HEAD -> no-op exit.
+#   * Version scheme: v<latest upstream release>.<n>, n = highest existing
+#     fork suffix for that upstream version, + 1 (v1.27.0.1 -> v1.27.0.2;
+#     resets to .1 when upstream releases a new version).
+#
+# The build mirrors the macos-arm64 job in continuous-integration.yml
+# (macos-15 runner, Qt 6.12, deployment target 14) but stands alone in this
+# workflow: pushes made with GITHUB_TOKEN do not trigger other workflows, so
+# the inherited CI release job can never be woken by a tag pushed from here.
+# NO Apple signing/notary secrets are used (this fork has none): with no
+# APPLE_CODESIGN_DEV the package step produces an ad-hoc signed DMG, exactly
+# like the hand-built v1.27.0.1 asset.
+#
+# Downstream: remusa/homebrew-tap's update-casks.yml watches THIS repo's
+# latest release and bumps Casks/deskflow-patched.rb itself. See the header
+# of that cask for the full chain.
+
+name: Sync upstream (patched builds)
+
+on:
+  schedule:
+    # Daily 05:23 UTC — off the top of the hour, and after the tap's
+    # midnight-UTC cask check has already run for the day.
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Cherry-pick and report the would-be release, but do not build, push, or release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync, build and release macos-arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout fork master (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Rebase patch stack onto upstream master
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/deskflow/deskflow.git 2>/dev/null \
+            || git remote set-url upstream https://github.com/deskflow/deskflow.git
+          git fetch --tags origin master feat/per-computer-clipboard-sharing
+          git fetch --tags upstream master
+
+          OLD_HEAD="$(git rev-parse HEAD)"
+          UPSTREAM_SHA="$(git rev-parse upstream/master)"
+
+          # Fork-only commits, oldest first: the patch stack to replay.
+          STACK="$(git rev-list --reverse "upstream/master..HEAD")"
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Upstream master (${UPSTREAM_SHA}) is already in fork HEAD — nothing to rebase."
+            TARGET="$(git rev-parse HEAD)"
+            NEED_PUSH=false
+          else
+            if [ -z "$STACK" ]; then
+              echo "::error::Fork master has no commits of its own over upstream — refusing to publish a plain upstream build as a patched release."
+              exit 1
+            fi
+            echo "Replaying patch stack onto upstream/master:"
+            echo "$STACK"
+            git checkout -b sync-target upstream/master
+            for c in $STACK; do
+              if ! git cherry-pick "$c"; then
+                git cherry-pick --abort || true
+                echo "::error::Cherry-pick of $c conflicts. Nothing was pushed or released. Rebase the patch stack by hand, push to master, then re-run."
+                exit 1
+              fi
+            done
+            TARGET="$(git rev-parse HEAD)"
+            NEED_PUSH=true
+          fi
+
+          # Version: v<latest upstream release>.<next suffix>
+          UPVER="$(gh release view --repo deskflow/deskflow --json tagName --jq '.tagName' | sed 's/^v//')"
+          MAXN=0
+          for t in $(git tag -l "v${UPVER}.*"); do
+            n="${t##*.}"
+            case "$n" in (*[!0-9]*|'') continue ;; esac
+            if [ "$n" -gt "$MAXN" ]; then MAXN="$n"; fi
+          done
+          LABEL="${UPVER}.$((MAXN + 1))"
+          TAG="v${LABEL}"
+
+          # No-ops: a release for this exact tag already exists, or we are
+          # already synced and the latest fork release points at HEAD.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — nothing to do."
+            echo "release_needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$NEED_PUSH" = "false" ]; then
+            LATEST_TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' || true)"
+            if [ -n "$LATEST_TAG" ] && [ "$(git rev-parse "${LATEST_TAG}^{commit}" 2>/dev/null || echo none)" = "$TARGET" ]; then
+              echo "Already synced and latest release $LATEST_TAG points at HEAD — nothing to do."
+              echo "release_needed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          {
+            echo "## Deskflow ${LABEL} (patched) — per-computer clipboard sharing"
+            echo ""
+            echo "Automatic fork build: deskflow/deskflow@${UPSTREAM_SHA} plus the"
+            echo "per-computer clipboard sharing patch, synced by the"
+            echo "\`sync-upstream.yml\` workflow. Ad-hoc signed, not notarized"
+            echo "(same as v1.27.0.1). Consumed via the deskflow-patched cask in"
+            echo "remusa/homebrew-tap."
+            echo ""
+            if [ "$NEED_PUSH" = "true" ]; then
+              echo "### New upstream commits in this sync"
+              git log --format='- %s (%h)' "${OLD_HEAD}..upstream/master"
+              echo ""
+            fi
+            echo "### Fork commits on top of upstream"
+            git log --format='- %s (%h)' "upstream/master..HEAD"
+          } > release-notes.md
+          cat release-notes.md
+
+          echo "release_needed=true" >> "$GITHUB_OUTPUT"
+          echo "need_push=${NEED_PUSH}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "label=${LABEL}" >> "$GITHUB_OUTPUT"
+          echo "target=${TARGET}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies (mirrors CI macos-arm64)
+        if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run != true
+        uses: ./.github/actions/install-dependencies
+        with:
+          qt-version: "6.12"
+
+      - name: Configure (macos-arm64)
+        if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run != true
+        run: |
+          cmake -Bbuild -DCMAKE_BUILD_TYPE=Release -DSKIP_BUILD_TESTS=ON \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            -DCMAKE_OSX_ARCHITECTURES="arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=14 \
+            -DPACKAGE_VERSION_LABEL="${{ steps.sync.outputs.label }}"
+
+      - name: Build package (same retry loop as CI)
+        if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run != true
+        run: |
+          packaged=false
+          for i in $(seq 1 5); do
+            if cmake --build build --config Release -j8 --target package; then
+              echo "Package successful"
+              packaged=true
+              break
+            else
+              echo "Package attempt $i failed"
+              sleep 5
+            fi
+          done
+          if [ "$packaged" != true ]; then
+            echo "::error::Package step failed after 5 attempts. Nothing was pushed."
+            exit 1
+          fi
+          ls -lh build/*.dmg
+
+      - name: Verify DMG
+        if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          DMG="build/deskflow-${{ steps.sync.outputs.label }}-macos-arm64.dmg"
+          test -f "$DMG"
+          hdiutil verify "$DMG"
+          MOUNT="$(hdiutil attach -nobrowse -readonly "$DMG" | tail -1 | awk -F '\t' '{print $NF}')"
+          echo "Mounted at $MOUNT"
+          test -d "$MOUNT/Deskflow.app"
+          codesign -dv "$MOUNT/Deskflow.app" 2>&1 | head -5
+          hdiutil detach "$MOUNT"
+
+      # Only reached after a successful build: publish the rebased stack and
+      # the tag. The stack rewrite is a force-push by construction (cherry-pick
+      # onto a new upstream base mints new SHAs) — --force-with-lease guards
+      # against racing a manual push to the fork in the meantime. GITHUB_TOKEN
+      # pushes do not trigger the inherited CI workflow; that is intended here,
+      # this workflow already built and (next step) releases the asset itself.
+      - name: Push rebased stack and tag to fork
+        if: steps.sync.outputs.release_needed == 'true' && steps.sync.outputs.need_push == 'true' && inputs.dry_run != true
+        env:
+          TAG: ${{ steps.sync.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git push --force-with-lease origin HEAD:master
+          git push --force-with-lease origin HEAD:feat/per-computer-clipboard-sharing
+          git push origin "$TAG" || echo "Tag $TAG already on remote (release-only retry) — continuing."
+
+      - name: Create GitHub release with DMG
+        if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.sync.outputs.tag }}
+          LABEL: ${{ steps.sync.outputs.label }}
+        run: |
+          set -euo pipefail
+          DMG="build/deskflow-${LABEL}-macos-arm64.dmg"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping create."
+            exit 0
+          fi
+          gh release create "$TAG" "$DMG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Deskflow ${LABEL} (patched) — per-computer clipboard sharing" \
+            --notes-file release-notes.md
+
+      - name: Dry-run summary
+        if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run == true
+        run: |
+          echo "Dry run: would build deskflow-${{ steps.sync.outputs.label }}-macos-arm64.dmg"
+          echo "from target ${{ steps.sync.outputs.target }} (need_push=${{ steps.sync.outputs.need_push }}),"
+          echo "tag ${{ steps.sync.outputs.tag }}, push to master + feat/per-computer-clipboard-sharing, then release."
+          git log --oneline upstream/master..HEAD || true
