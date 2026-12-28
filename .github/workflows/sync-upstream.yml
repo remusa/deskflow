@@ -76,7 +76,12 @@ jobs:
           git remote add upstream https://github.com/deskflow/deskflow.git 2>/dev/null \
             || git remote set-url upstream https://github.com/deskflow/deskflow.git
           git fetch --tags origin master feat/per-computer-clipboard-sharing
-          git fetch --tags upstream master
+          # No --tags for upstream: both repos carry a `continuous` tag
+          # pointing at different commits, and a clobbering tag fetch fails
+          # the step (seen 2026-12-28). Upstream tags are not needed here —
+          # the version comes from the GitHub API, and cherry-pick needs
+          # only the master commits.
+          git fetch upstream master
 
           OLD_HEAD="$(git rev-parse HEAD)"
           UPSTREAM_SHA="$(git rev-parse upstream/master)"
