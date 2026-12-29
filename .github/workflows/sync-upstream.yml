@@ -218,10 +218,12 @@ jobs:
       # instantly on launch, while deskflow-core --version still works, which
       # is how v1.27.0.2 shipped broken. Re-signing the mounted bundle deep
       # ad-hoc WITHOUT --options runtime (codesign's default) makes the whole
-      # bundle uniformly adhoc/no-runtime and it launches. The mount is
-      # read-write, so the re-sign lands in the DMG asset itself; the GUI
-      # binary --version run below is the smoke test that would have caught
-      # v1.27.0.2 (core alone does not link QtWidgets).
+      # bundle uniformly adhoc/no-runtime and it launches. The CPack DMG
+      # mounts read-only, so the app is copied to a staging dir, re-signed
+      # there, smoke-tested, and the DMG rebuilt from staging — the shipped
+      # asset is the re-signed one. The GUI binary --version run below is
+      # the smoke test that would have caught v1.27.0.2 (core alone does
+      # not link QtWidgets).
       - name: Verify DMG (re-signs ad-hoc without hardened runtime first)
         if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run != true
         run: |
@@ -231,12 +233,17 @@ jobs:
           hdiutil verify "$DMG"
           echo "Y" | hdiutil attach "$DMG" -nobrowse -mountpoint /tmp/deskflow-dmg
           test -d /tmp/deskflow-dmg/Deskflow.app
-          codesign --force --deep --sign - /tmp/deskflow-dmg/Deskflow.app
-          codesign --verify --deep --strict /tmp/deskflow-dmg/Deskflow.app
-          codesign -dv /tmp/deskflow-dmg/Deskflow.app 2>&1 | head -5
-          /tmp/deskflow-dmg/Deskflow.app/Contents/MacOS/Deskflow --version
-          /tmp/deskflow-dmg/Deskflow.app/Contents/MacOS/deskflow-core --version
+          mkdir -p /tmp/deskflow-stage
+          cp -R /tmp/deskflow-dmg/Deskflow.app /tmp/deskflow-stage/
           hdiutil detach /tmp/deskflow-dmg
+          codesign --force --deep --sign - /tmp/deskflow-stage/Deskflow.app
+          codesign --verify --deep --strict /tmp/deskflow-stage/Deskflow.app
+          codesign -dv /tmp/deskflow-stage/Deskflow.app 2>&1 | head -5
+          /tmp/deskflow-stage/Deskflow.app/Contents/MacOS/Deskflow --version
+          /tmp/deskflow-stage/Deskflow.app/Contents/MacOS/deskflow-core --version
+          rm -f "$DMG"
+          hdiutil create -volname Deskflow -srcfolder /tmp/deskflow-stage -ov -format UDZO "$DMG"
+          hdiutil verify "$DMG"
 
       # Only reached after a successful build: publish the rebased stack and
       # the tag. The stack rewrite is a force-push by construction (cherry-pick
