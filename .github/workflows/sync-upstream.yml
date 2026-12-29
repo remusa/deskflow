@@ -210,7 +210,19 @@ jobs:
       # "Y" piped to attach — parsing attach's stdout table is how the first
       # version failed with "hdiutil: attach canceled" on the hosted runner,
       # 2026-12-28), plus a codesign report.
-      - name: Verify DMG
+      #
+      # RE-SIGN before verifying (2026-12-28, v1.27.0.2 defect): CPack signs
+      # with hardened runtime even for an ad-hoc identity, and under library
+      # validation macOS 27 refuses to load the bundled Qt frameworks into
+      # the GUI binary ("different Team IDs") — the app installs but exits
+      # instantly on launch, while deskflow-core --version still works, which
+      # is how v1.27.0.2 shipped broken. Re-signing the mounted bundle deep
+      # ad-hoc WITHOUT --options runtime (codesign's default) makes the whole
+      # bundle uniformly adhoc/no-runtime and it launches. The mount is
+      # read-write, so the re-sign lands in the DMG asset itself; the GUI
+      # binary --version run below is the smoke test that would have caught
+      # v1.27.0.2 (core alone does not link QtWidgets).
+      - name: Verify DMG (re-signs ad-hoc without hardened runtime first)
         if: steps.sync.outputs.release_needed == 'true' && inputs.dry_run != true
         run: |
           set -euo pipefail
@@ -219,7 +231,10 @@ jobs:
           hdiutil verify "$DMG"
           echo "Y" | hdiutil attach "$DMG" -nobrowse -mountpoint /tmp/deskflow-dmg
           test -d /tmp/deskflow-dmg/Deskflow.app
+          codesign --force --deep --sign - /tmp/deskflow-dmg/Deskflow.app
+          codesign --verify --deep --strict /tmp/deskflow-dmg/Deskflow.app
           codesign -dv /tmp/deskflow-dmg/Deskflow.app 2>&1 | head -5
+          /tmp/deskflow-dmg/Deskflow.app/Contents/MacOS/Deskflow --version
           /tmp/deskflow-dmg/Deskflow.app/Contents/MacOS/deskflow-core --version
           hdiutil detach /tmp/deskflow-dmg
 
